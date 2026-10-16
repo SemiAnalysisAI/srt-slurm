@@ -114,6 +114,7 @@ class TestDockerCommand:
             "--ipc host",
             "--cap-add PERFMON",
             "--cap-add SYS_NICE",
+            "--cap-add SYS_PTRACE",
             "-v /data/model:/model",
             "--entrypoint ",
         ):

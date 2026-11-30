@@ -16,6 +16,7 @@ from srtctl.benchmarks.base import SCRIPTS_DIR
     [
         ("dynamo", "/engine/control/start_profile", "/engine/control/stop_profile"),
         ("sglang", "/start_profile", "/stop_profile"),
+        ("vllm", "/start_profile", "/stop_profile"),
     ],
 )
 def test_profiling_shell_uses_frontend_control_routes(frontend_type, start_path, stop_path):
@@ -691,6 +692,7 @@ class TestVllmNsysProfilerConfig:
         runtime = SimpleNamespace(
             model_path=Path("/model"),
             is_hf_model=False,
+            worker_model_arg="/model",
             request_plane="nats",
             network_interface="eth0",
         )
@@ -1161,7 +1163,7 @@ class TestProfilingIntegration:
         from srtctl.core.schema import BenchmarkConfig, ModelConfig, ResourceConfig, RoleConfig, SrtConfig
 
         runner = get_runner("sglang-bench")
-        runtime = SimpleNamespace(frontend_port=8000)
+        runtime = SimpleNamespace(frontend_port=8000, benchmark_endpoint="http://localhost:8000")
 
         config = SrtConfig(
             name="test",

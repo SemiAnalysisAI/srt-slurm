@@ -355,7 +355,8 @@ class DockerLauncher(Launcher):
             if spec.output:
                 output = Path(spec.output.replace("%N", host))
                 output.parent.mkdir(parents=True, exist_ok=True)
-                line += f" > {shlex.quote(str(output))} 2>&1"
+                # Append, like srun --open-mode=append: the benchmark injects stage markers into live logs.
+                line += f" >> {shlex.quote(str(output))} 2>&1"
             lines.append(line)
         script = f"exec {lines[0]}" if len(lines) == 1 else " & ".join(lines) + " & wait"
         logger.info("docker launcher command: %s", script)

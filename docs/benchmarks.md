@@ -16,7 +16,9 @@ reach the log, so clients must flush their output (for Python clients, set
 `PYTHONUNBUFFERED: "1"` in their environment). Manual/serve-only jobs have no
 benchmark client to stream, and separate post-eval logs are not included.
 
-**Per-type fields.** Every type accepts the shared fields (`placement`, `colocate_with_frontend`, `stream_output`, `aiperf_package`, `aiperf_args`, and `concurrencies`, which power telemetry reads for its measurement windows whatever the type) plus the fields its runner reads. [Benchmark types](schema-reference.md#benchmark-types), generated from the runner registry, lists them per type.
+**Per-type fields.** Every type accepts the shared fields (`placement`, `colocate_with_frontend`, `stream_output`, `aiperf_package`, `aiperf_args`, `target_service`, `target_port`, and `concurrencies`, which power telemetry reads for its measurement windows whatever the type) plus the fields its runner reads. [Benchmark types](schema-reference.md#benchmark-types), generated from the runner registry, lists them per type.
+
+**Targeting a service (`target_service`).** By default, benchmarks target the job's frontend (`http://localhost:<frontend_port>` and `SRT_FRONTEND_HOST`/`SRT_FRONTEND_PORT`). When a `services:` entry sits in front of the frontend (for example, a gateway proxying inference requests alongside a sandbox service), set `benchmark.target_service: <service-name>` (and optionally `benchmark.target_port`, which defaults to that service's TCP/HTTP `readiness` port). Built-in runners, `post_eval`, and `SRT_FRONTEND_HOST`/`SRT_FRONTEND_PORT` all point at instance 0 (the first node) of `<service-name>` on that port. Services with `placement.per: worker` cannot be targeted. See [examples/features/gateway-and-sandbox.yaml](https://github.com/NVIDIA/srt-slurm/blob/main/examples/features/gateway-and-sandbox.yaml).
 
 A `schema: 2` recipe that sets a field its type does not use is rejected at load with the list of accepted fields. Before this, such a field was a silent no-op (`isl` on `gsm8k`, `num_shots` on `sa-bench`). Each runner declares its fields as `config_fields`; adding a field to a runner means adding it there.
 
@@ -62,18 +64,19 @@ Every custom benchmark command receives frontend metadata plus mode-specific met
 | `SRT_DECODE_ENDPOINTS`          | comma-separated `IP:port`      | Decode worker endpoints |
 | `SRT_AGG_IPS`                   | comma-separated IPs            | Aggregated worker leader IPs |
 | `SRT_AGG_ENDPOINTS`             | comma-separated `IP:port`      | Aggregated worker endpoints |
-| `AIPERF_SERVER_METRICS_URLS`    | comma-separated HTTP URLs      | AIPerf-compatible `/metrics` URLs for all logical workers (plus SGLang attention-DP followers) |
+| `AIPERF_SERVER_METRICS_URLS`    | comma-separated HTTP URLs      | AIPerf-compatible `/metrics` URLs for all logical workers (plus SGLang attention-DP and vLLM data-parallel followers) |
 | `SRT_SERVICE_<NAME>_NODES`      | comma-separated hostnames      | Nodes each launched service runs on, in placement order; `<NAME>` is the service name upper-cased with non-alphanumerics as `_` |
 | `SRT_SERVICE_<NAME>_IPS`        | comma-separated IPs            | The same nodes' fabric IPs (the first is the head of a `ray` service) |
 | `SRT_SERVICE_<NAME>_NODE_COUNT` | int                            | How many nodes the service spans |
+| `SRT_SERVICE_<NAME>_PORT`       | port                           | First declared or kind-default TCP/HTTP readiness port of the service (when present) |
 | `SRT_GPUS_PER_NODE`             | int                            | `resources.gpus_per_node` |
 | `SRT_WORKER_NODES`              | comma-separated hostnames      | Every engine worker node (empty when the job has no engine roles) |
 
-Only variables for roles present in the recipe are emitted. Entries follow logical topology order (prefill index, decode index, or aggregated index). Multi-node follower ranks are excluded because they do not own separate engines; co-located logical workers retain repeated IPs and distinct ports so list positions remain aligned. One exception applies to `AIPERF_SERVER_METRICS_URLS`: an SGLang role with `dp-size` (or `data-parallel-size`) greater than 1 also lists each follower's URL right after its leader, because every node of an attention-DP worker schedules its own DP ranks and exports their metrics. For such a role the metrics list no longer aligns position by position with `SRT_*_ENDPOINTS`. Dynamo sidecar workers keep logical leaders only. With a Dynamo frontend, endpoint and metrics URLs use each leader's `DYN_SYSTEM_PORT`; other frontends use the worker HTTP port. If KVBM metrics are configured, their URLs are appended to `AIPERF_SERVER_METRICS_URLS` after the logical worker URLs.
+Only variables for roles present in the recipe are emitted. Entries follow logical topology order (prefill index, decode index, or aggregated index). Multi-node follower ranks are excluded because they do not own separate engines; co-located logical workers retain repeated IPs and distinct ports so list positions remain aligned. One exception applies to `AIPERF_SERVER_METRICS_URLS`: an SGLang role with more than one DP rank (`attn-dp-size`, or `dp-size` / `data-parallel-size`, greater than 1) also lists each follower's URL right after its leader, because every node of an attention-DP worker schedules its own DP ranks and exports their metrics. The same applies to a vLLM role with `data-parallel-size` greater than 1: each per-GPU rank (`dp_launch_mode: per_gpu`), and each node holding whole TP x PP x PCP replicas under `dp_launch_mode: per_node`, serves the requests routed to its own ranks and exports their request, token and speculative-decoding counters; the headless nodes of a replica that spans nodes still report through its leader. For such a role the metrics list no longer aligns position by position with `SRT_*_ENDPOINTS`. With a Dynamo frontend, endpoint and metrics URLs use each leader's `DYN_SYSTEM_PORT`; other frontends use the worker HTTP port. Dynamo sidecar workers keep logical leaders only, also for SGLang attention DP: `SRT_*_ENDPOINTS` names each leader's native engine HTTP port, and `AIPERF_SERVER_METRICS_URLS` names, at the same position, that leader's native engine metrics on the same port (`/metrics`, or `/prometheus/metrics` for a TRT-LLM role that opts into performance metrics), or, where the engine serves none (TRT-LLM's OpenEngine gRPC server without that opt-in), the sidecar's runtime `/metrics` on its `DYN_SYSTEM_PORT`. Built-in AIPerf runners instead receive every target Tachometer scrapes (see [Native sidecars](sidecars.md#metrics)). If KVBM metrics are configured, their URLs are appended to `AIPERF_SERVER_METRICS_URLS` after the logical worker URLs.
 
 Two caveats for `AIPERF_SERVER_METRICS_URLS`:
 
-- **Dynamo TRT-LLM worker URLs are advertised when engine metrics are enabled.** This is the default via `engine.publish_metrics: true` (`--publish-metrics`) when the combined setting is omitted; `engine.publish_events_and_metrics: true` also enables them. False or unset uses `engine.publish_metrics` to decide whether to publish metrics and advertise worker URLs. URLs are omitted when metrics-only is false and the legacy combined flag is false or unset, including with observability enabled. This applies to built-in AIPerf and custom benchmarks, excluding sidecars, whose behavior is unchanged. Runtime-only metrics may still exist but do not constitute an engine-metrics capture. With `frontend.type: trtllm_serve` the gate is the worker's own engine config instead: its `/prometheus/metrics` URL is advertised when that role's `args.return_perf_metrics` is true (the srtctl default for trtllm_serve recipes; an explicit `false` drops the URL). KVBM URLs are unaffected; KVBM serves its own endpoint regardless of the flag.
+- **Dynamo TRT-LLM worker URLs are advertised when engine metrics are enabled.** This is the default via `engine.publish_metrics: true` (`--publish-metrics`) when the combined setting is omitted; `engine.publish_events_and_metrics: true` also enables them. False or unset uses `engine.publish_metrics` to decide whether to publish metrics and advertise worker URLs. URLs are omitted when metrics-only is false and the legacy combined flag is false or unset, including with observability enabled. This applies to built-in AIPerf and custom benchmarks, excluding custom benchmarks with sidecars, which always receive one URL per logical worker. TRT-LLM sidecars do not receive `--publish-metrics`, so for built-in AIPerf only `engine.publish_events_and_metrics: true` advertises their URLs: the sidecar runtime endpoint and, when the role's `args` opt into performance metrics (`return_perf_metrics: true` or `perf_metrics_output_dir`), the OpenEngine Prometheus listener (see [Native sidecars](sidecars.md#metrics)). Runtime-only metrics may still exist but do not constitute an engine-metrics capture. With `frontend.type: trtllm_serve` the gate is the worker's own engine config instead: its `/prometheus/metrics` URL is advertised when that role's `args.return_perf_metrics` is true (the srtctl default for trtllm_serve recipes; an explicit `false` drops the URL). KVBM URLs are unaffected; KVBM serves its own endpoint regardless of the flag.
 - **An explicit `AIPERF_SERVER_METRICS_URLS` in the recipe `environment:` wins.** Injection is skipped when the variable is already set, so a curated endpoint list is never clobbered.
 
 Values in `benchmark.env` are applied last and can explicitly override any automatically injected variable.
@@ -98,11 +101,15 @@ benchmark:
 ```
 
 The launcher checks these seven values before downloading anything. It clones InferenceX `main`
-and its AIPerf submodule into temporary storage, runs InferenceX's `srt_agentic.sh` against the
-ready srt-slurm frontend, and removes the checkout afterward. AIPerf artifacts and the aggregate
-JSON are written under `/logs/agentic` by default. The benchmark container needs network access
-to GitHub, package downloads, and the AgentX trace dataset. The launch log records the resolved
-InferenceX and AIPerf commits.
+into temporary storage, runs InferenceX's `srt_agentic.sh` against the ready srt-slurm frontend,
+and removes the checkout afterward. InferenceX installs the `agentx-harness` release pinned in its
+`requirements.txt`; for InferenceX commits before
+[SemiAnalysisAI/InferenceX#3940](https://github.com/SemiAnalysisAI/InferenceX/pull/3940), which
+still vendor the harness as the `utils/aiperf` submodule, the launcher also fetches that
+submodule. AIPerf artifacts and the aggregate JSON are written under `/logs/agentic` by default.
+The benchmark container needs network access to GitHub, package downloads, and the AgentX trace
+dataset. The launch log records the resolved InferenceX commit and the pinned `agentx-harness`
+version or AIPerf submodule commit.
 
 Set `AGENTX_INFERENCEX_REF` in `benchmark.env` to pin an InferenceX commit for repeatable runs.
 `CONC_LIST` can specify multiple space-separated concurrency values; `CONC` is still required.
@@ -124,12 +131,57 @@ benchmark:
   osl: 1024                          # Required: Output sequence length
   concurrencies: [256, 512]          # Required: Concurrency levels to test
   req_rate: "inf"                    # Optional: Request rate (default: "inf")
+  endpoint: "/v1/completions"        # Optional: API path (default: "/v1/completions")
   reuse_http_connections: false      # Optional: Reuse HTTP connections (default: false)
+  env: {}                            # Optional: Environment passed to the benchmark client
+  dataset_cache_dir: "/lustre/shared/sa-bench-cache"  # Optional: Cache generated prompts
 ```
 
 **Concurrencies format**: Can be a list `[128, 256, 512]` or x-separated string `"128x256x512"`.
 
+On `/v1/chat/completions` the frontend renders the chat template itself, so SA-Bench sends the bare prompt as a message instead of rendering it a second time. Keep `use_chat_template: true` there: the template's tokens are reserved inside the `isl` budget, so the served input length still matches `isl`.
+
 When `reuse_http_connections` is enabled, each `benchmark_serving.py` process uses one keep-alive connection pool. Warmup and formal runs remain isolated in separate processes and therefore never share a pool. The option currently applies only to SA-Bench's Dynamo HTTP adapter.
+
+For offline Hugging Face models, mount the model cache in the benchmark container and set `HF_HUB_CACHE` and `HF_HUB_OFFLINE` in `benchmark.env`. The `glm_moe_dsa` custom tokenizer resolves a cached model ID to its local snapshot.
+
+#### Dataset caching
+
+Building the `random` dataset tokenizes and decodes every prompt, which costs minutes per run at long ISL and repeats for every concurrency point in a sweep. Set `dataset_cache_dir` to a host directory to do that work once and reuse it:
+
+```yaml
+benchmark:
+  type: "sa-bench"
+  isl: 8192
+  osl: 1
+  concurrencies: "1x2x4x8x16"
+  dataset_cache_dir: "/lustre/shared/sa-bench-cache"
+```
+
+The directory is created if missing and mounted into the benchmark container at `/sa-bench-dataset-cache`, so cache files written by one job are picked up by the next. Caching applies to `dataset_name: random` only; leaving the field unset keeps the default behavior of regenerating prompts every run. The `SA_BENCH_DATASET_CACHE_DIR` environment variable works as a fallback when the benchmark script is invoked directly.
+
+When `model.path` points into a Hugging Face `models--*/snapshots/<revision>`
+cache, srt-slurm mounts the model cache root rather than only the snapshot and
+passes the preserved snapshot path to workers and `cache-inputs`. This keeps
+relative links into `blobs/` valid; no extra recipe mount is required.
+
+Cache files are named for the values that matter when deciding what to delete — served model name, ISL, OSL and prompt count — followed by a digest of the remaining key fields:
+
+```
+my-model-fp8_isl8192_osl1_n32_3f9ac2b1.pkl
+```
+
+The digest covers the seed, range ratio, prefix length, chat-template behavior and tokenizer, so datasets that differ only in those never collide. The tokenizer is identified by its file fingerprint, not by its container path, so `srtctl cache-inputs` and a job that mount the same model at different paths share one file. A separate file per prompt count is expected: `num_prompts` is derived from the concurrency level, and because it changes how many draws come out of the seeded RNG, a dataset built for one concurrency is not a subset of another.
+
+Each file stores the full parameter set alongside the prompts, including a SHA-256 fingerprint of the tokenizer files (`tokenizer.json`, `tokenizer_config.json`, `special_tokens_map.json`). That fingerprint is verified on load, so replacing a checkpoint at the same path invalidates the cache instead of silently reusing prompts built for the old tokenizer. Model weights are deliberately not hashed — they never affect prompt generation.
+
+Caching is best effort. A corrupt file, a read-only directory or a full filesystem logs a warning and falls back to generating the dataset; the benchmark never fails because of the cache. Writes are published atomically, so concurrent sweeps sharing one directory cannot read a partially written file.
+
+By default the first job that needs a dataset pays for building it. To move that cost off the GPU allocation entirely, fill the cache ahead of time with [`srtctl cache-inputs`](cli.md#srtctl-cache-inputs), which builds every dataset the recipe's benchmark loop would build on a single node without GPUs:
+
+```bash
+srtctl cache-inputs -f disagg.yaml
+```
 
 ### sglang-bench
 
@@ -315,6 +367,7 @@ post_eval:
     - bash
     - /infmax-workspace/benchmarks/evals/run.sh
     - "{endpoint}"
+  container_image: eval-image  # optional; the eval's image (alias or URI), default model.container
 ```
 
 Fields: [PostEvalConfig](schema-reference.md#postevalconfig). `command` may use `{endpoint}` (the frontend URL) and `{infmax_workspace}`; it is not shell-interpreted.

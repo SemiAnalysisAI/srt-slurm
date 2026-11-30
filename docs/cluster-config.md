@@ -42,6 +42,8 @@ reporting:
     # archive: ["artifacts/**/profile_export.jsonl", "*.out"]   # also pack the worker logs
 ```
 
+**release_nodes_before_postprocess**: Off by default. When `true`, post-processing first writes the final lockfile, the lockfile comparison and the energy report (which record the allocation the run used), then shrinks the job to the node running the batch script with `scontrol update JobId=<job_id> NodeList=<batch host>`, so every other node goes back to the scheduler before the S3 upload. By then every worker, frontend and service step has stopped and host teardown has run. The S3 upload and the AI failure analysis then run on that batch host instead of the head node. srtctl checks the result with `squeue -j <job_id>`: a job on the batch host alone is a verified release; a job still on its old nodes is a failure even when scontrol exited 0 (slurmctld accepts an update to the job's submitted `--nodelist` as a no-op); when squeue cannot answer, scontrol's exit code stands and the release is recorded as unverified. If scontrol times out, only a squeue showing the batch host alone counts as a release. After a release srtctl applies the resize script scontrol writes (`SLURM_NODELIST`, `SLURM_JOB_NODELIST`, `SLURM_NNODES`, `SLURM_JOB_NUM_NODES`, `SLURM_JOB_CPUS_PER_NODE`, and unsets `SLURM_NPROCS` / `SLURM_NTASKS` / `SLURM_TASKS_PER_NODE`) to its own environment so later sruns target the one-node allocation; the script is parsed, never executed, and other names in it are ignored. Slurm refuses the shrink when the cluster sets `SchedulerParameters=disable_job_shrink` or the job uses arbitrary task distribution; the refusal is logged as a WARNING and the upload runs on the head node of the full allocation as before. Heterogeneous jobs (`use_het_jobs`, `resources.het_jobs`) are skipped, and so is any job shutting down on SIGTERM or SIGINT: at the time limit or after `scancel` Slurm refuses to resize a job that is already ending, so srtctl does not try for any signal-driven shutdown. A job that stops on a failed worker still releases. A signal that arrives while `scontrol update` is running ends the job as before, and `allocation-release.json` records the interrupted attempt. Every attempt or skip is recorded in `allocation-release.json` in the log directory (`requested`, `succeeded`, `retained`, `released`, `verified`, `reason`, `duration_s`, `job_id`, `timestamp`), which ships with the uploaded logs. `srtctl dry-run` prints a "Node release" line when the setting is on.
+
 **output_dir**: When set, job logs are written to `output_dir/{job_id}/logs` instead of `srtctl_root/outputs/{job_id}/logs`. Useful for CI/CD and ephemeral environments.
 
 **record_launch_plan**: Set `true` to record the realized launch plan (`output.record_launch_plan`) for every recipe on the cluster. Because the launch plan lives under the normal log directory, existing S3 postprocessing and external collectors that archive the complete log directory include it without a separate upload path.
@@ -55,6 +57,33 @@ reporting:
 **preflight**: `srtctl apply` normally stats `model.path`, `model.container` and the telemetry images on the submitting node before calling sbatch. On clusters where those live only on compute nodes (node-local NVMe such as `/raid/models`), that check can never pass from the login node; set `preflight: false` and every `apply` behaves as if `--no-preflight` had been passed, with an INFO line saying so. Paths are still resolved at runtime and the framework fails loudly on the compute node if one is genuinely missing.
 
 **nginx_raise_ulimit**: When set to `true` or `false`, this value is applied to jobs that omit `frontend.nginx_raise_ulimit` in the recipe. Use `true` on clusters where raising the nginx container's open-file limit is allowed; leave unset if each job should rely on the frontend default (`false`). A recipe that sets `frontend.nginx_raise_ulimit` always wins.
+
+### Launcher
+
+`launcher` picks where a job's processes run. `slurm` (the default) runs each process as an `srun` step inside the allocation `sbatch` hands out. `docker` runs the whole job on the machine you type `srtctl apply` on, for a single GPU VM without Slurm. It needs Docker with the NVIDIA Container Toolkit (`docker run --gpus all` must work) and the binaries `make setup ARCH=x86_64` (or `aarch64`) installs:
+
+```yaml
+launcher: docker
+# docker_args: ["--user", "1000:1000"]   # extra `docker run` arguments for every container
+# docker_gpus: "device=2,3,4,5"          # `--gpus` value for every container (default: all)
+```
+
+Under `launcher: docker`, `srtctl apply` renders the same job script, stages `outputs/<job_id>/` the same way, and runs the script in the foreground with `SRTCTL_JOB_ID=docker-<timestamp>` in place of `SLURM_JOB_ID`; its output is teed to `logs/sweep_<job_id>.log`. The orchestrator, health checks, benchmarks and postprocessing are unchanged; only the launcher underneath differs:
+
+| | `slurm` | `docker` |
+|---|---|---|
+| Container launch | `srun --container-image ...` (pyxis/enroot) | `docker run --rm --gpus <docker_gpus or all> --network host --ipc host --cap-add PERFMON --cap-add SYS_NICE -v <mounts> ...` |
+| Container working directory | `srun_options: container-workdir` | the same option, as `docker run -w` (other `srun_options` are ignored, unknown ones with a warning) |
+| Host command (`host_setup`, no container) | `srun` on each node | `bash` on this machine, in its own process group |
+| GPU subset per worker | `CUDA_VISIBLE_DEVICES` from the bash wrapper | same |
+| Graceful stop of a named step | `scancel --signal=TERM --full <job>.<step>` | `docker kill --signal=TERM srtctl_<job>_<step>` (or `killpg` for a host command) |
+| Node and address | the allocation's nodelist, IP on `network_interface` | this host, `127.0.0.1` |
+
+Every container sees the GPUs `docker_gpus` names (all of them by default) and shares the host network, so the per-worker GPU masks and the ports `NodePortAllocator` already hands out to colocated workers keep processes apart. On a shared or partly faulty machine, `docker_gpus: "device=2,3,4,5"` restricts every container to those devices; docker renumbers them from 0, so a worker's `CUDA_VISIBLE_DEVICES=0,1,2,3` then means physical GPUs 2-5. Containers get `--cap-add SYS_NICE` so engines can pin each rank to its GPU's NUMA node as they do in an srun step (SGLang otherwise logs "User lacks permission to set NUMA affinity" and runs unpinned), and `--cap-add PERFMON` so nsys CPU sampling (`observability.nsys.cpu_sampling`, on by default) works on a host whose `kernel.perf_event_paranoid` refuses performance counters to unprivileged processes, as a Slurm cluster's permissive setting lets it. A mounted directory whose symlinks point outside it, such as a HuggingFace hub snapshot (`models--org--name/snapshots/<rev>`, every file a relative link into the blob store), is handled by mounting the common root of the directory and its link targets at its host path and creating the recipe's container path (`/model`) as a symlink to it, so the links resolve as they do on the host. A sweep runs its points one after another. Ctrl+C stops the orchestrator, which stops its containers the same way it stops Slurm steps.
+
+[`examples/docker/vllm-agg-1gpu.yaml`](https://github.com/NVIDIA/srt-slurm/blob/main/examples/docker/vllm-agg-1gpu.yaml) is a one-GPU recipe tested this way.
+
+`launcher: docker` checks the recipe before running it and refuses one that needs more than this machine: more than one node, `resources.het_jobs`, a dedicated frontend, benchmark or infra node, service pools (`services[].nodes`), an engine that launches each endpoint as one multi-task MPI step (TRT-LLM), or a `model.container` / `roles.<role>.container` that is an enroot image file (`.sqsh`) rather than a Docker image name. Enroot URIs such as `nvcr.io#nvidia/x:tag` are rewritten to `nvcr.io/nvidia/x:tag`. Containers run as root unless `docker_args` sets `--user`, so files they write under `outputs/` are root-owned. `srtctl monitor` and the MCP job tools read Slurm and do not see Docker-launcher jobs.
 
 ### Running without `srtslurm.yaml`
 

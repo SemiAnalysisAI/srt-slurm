@@ -28,6 +28,8 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from srtctl.core.slurm import AllocationShrink
+
 __all__ = [
     "FakePopen",
     "MockOptions",
@@ -143,6 +145,8 @@ class MockOptions:
     nodelist: tuple[str, ...] = ("mock-node-01",)
     # Fake IP returned for every hostname lookup.
     hostname_ip: str = "127.0.0.1"
+    # Optional distinct addresses for tests of traffic between different nodes.
+    hostname_ips: dict[str, str] = field(default_factory=dict)
     # Called with the keyword arguments of every srun launch, before the fake child starts.
     on_srun: Callable[[dict[str, Any]], None] | None = None
     # End a `benchmark.type: manual` hold at its first poll instead of serving until Ctrl+C.
@@ -238,14 +242,41 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
     def _fake_wait_for_port(*_args, **_kwargs) -> bool:
         return True
 
+    def _fake_chaos_node_python(_node: str, payload: dict[str, Any], **_kwargs) -> dict[str, Any]:
+        """Chaos node helper: one matching PID on discovery; SIGSTOP leaves it stopped (``T``), others running."""
+        pids = payload.get("pids")
+        if pids is None:
+            return {"matches": [{"pid": 4242, "cmd": payload.get("pattern", "")}], "errors": [], "returncode": 0}
+        state = "T" if payload.get("signal") == "STOP" else "S"
+        return {
+            "signalled": list(pids),
+            "verified_states": {str(p): state for p in pids},
+            "errors": [],
+            "returncode": 0,
+        }
+
     def _fake_wait_for_model(*_args, **_kwargs) -> bool:
         return True
 
-    def _fake_hostname_ip(*_args, **_kwargs) -> str:
-        return options.hostname_ip
+    def _fake_hostname_ip(hostname: str, *_args, **_kwargs) -> str:
+        return options.hostname_ips.get(hostname, options.hostname_ip)
 
     def _fake_nodelist() -> list[str]:
         return list(options.nodelist)
+
+    def _fake_batch_host() -> str | None:
+        return options.nodelist[0] if options.nodelist else None
+
+    def _fake_shrink(job_id: str, keep: str, **_kwargs) -> AllocationShrink:
+        return AllocationShrink(
+            requested=True,
+            succeeded=True,
+            retained=keep,
+            released=tuple(node for node in options.nodelist if node != keep),
+            verified=True,
+            reason=None,
+            duration_s=0.0,
+        )
 
     def _fake_put(url, json=None, timeout=None, **_kwargs):
         payload = dict(json or {})
@@ -269,10 +300,20 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
         ("srtctl.cli.mixins.worker_stage.start_srun_process", _fake_srun),
         ("srtctl.cli.mixins.frontend_stage.start_srun_process", _fake_srun),
         ("srtctl.cli.mixins.telemetry_stage.start_srun_process", _fake_srun),
+        ("srtctl.cli.mixins.telemetry_stage.list_step_ids", lambda *args, **kwargs: None),
         ("srtctl.cli.mixins.benchmark_stage.start_srun_process", _fake_srun),
         ("srtctl.cli.mixins.postprocess_stage.start_srun_process", _fake_srun),
         ("srtctl.cli.mixins.service_stage.start_srun_process", _fake_srun),
+        ("srtctl.chaos.actions.start_srun_process", _fake_srun),
+        ("srtctl.chaos.actions.run_node_python", _fake_chaos_node_python),
+        ("srtctl.chaos.actions.list_step_ids", lambda *args, **kwargs: None),
+        ("srtctl.chaos.actions.signal_step", lambda *args, **kwargs: False),
+        ("srtctl.chaos.targets.scrape_prometheus_text", lambda *args, **kwargs: None),
+        # Node release before post-processing (srtslurm.yaml release_nodes_before_postprocess).
+        ("srtctl.cli.mixins.postprocess_stage.get_batch_host", _fake_batch_host),
+        ("srtctl.cli.mixins.postprocess_stage.shrink_job_allocation", _fake_shrink),
         ("srtctl.frontends.dynamo.start_srun_process", _fake_srun),
+        ("srtctl.frontends.infera.start_srun_process", _fake_srun),
         ("srtctl.frontends.sglang.start_srun_process", _fake_srun),
         ("srtctl.frontends.static_router.start_srun_process", _fake_srun),
         ("srtctl.frontends.trtllm_serve.start_srun_process", _fake_srun),
@@ -285,10 +326,12 @@ def mock_infrastructure(*, options: MockOptions, output_dir: Path):
         ("srtctl.cli.mixins.frontend_stage.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.cli.mixins.benchmark_stage.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.cli.mixins.service_stage.get_hostname_ip", _fake_hostname_ip),
+        ("srtctl.frontends.infera.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.frontends.sglang.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.frontends.static_router.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.frontends.trtllm_serve.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.cli.mixins.worker_stage.get_hostname_ip", _fake_hostname_ip),
+        ("srtctl.chaos.targets.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.core.power.session.get_hostname_ip", _fake_hostname_ip),
         ("srtctl.core.power.cpu_session.get_hostname_ip", _fake_hostname_ip),
         # Port / model readiness checks.
